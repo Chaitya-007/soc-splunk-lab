@@ -10,12 +10,13 @@ A small, reproducible SOC project. It generates **synthetic** Windows, Okta and 
 |---|---|
 | `data/generate_logs.py` | Creates the three log files in `data/sample/` |
 | `data/threat_intel/blocklist.csv` | A tiny fictional threat-intel list used for enrichment |
-| `spl/queries.spl` | 7 SPL searches, each with a one-line "why" |
+| `spl/queries.spl` | 7 SPL searches, each with its condition, the query and a step-by-step explanation |
 | `splunk/props.conf` | Source type settings so Splunk reads timestamps and JSON correctly |
 | `detections/` | 3 Sigma-style rules (brute-force burst, encoded PowerShell, Okta MFA fatigue) |
 | `automation/` | Python detections, IP enrichment and `run_triage.py`, which chains them and writes a report |
 | `reports/` | Generated `triage_summary.md` and `alerts.json`, plus a written investigation report |
 | `tests/` | Unit tests that prove each detection fires on the attack and not on normal noise |
+| `screenshots/` | Splunk results for all 7 searches |
 
 ## The four scenarios
 
@@ -55,28 +56,35 @@ Output of the last command on the included data:
 
 ## Splunk results
 
-Screenshots from my own Splunk run on the sample data (time range: All time).
+Screenshots from my own Splunk run on the sample data (time range: All time). Each search uses the same condition as the matching Python detection and Sigma rule.
 
-**1. Failed logons by source IP**
-![Failed logons by source IP](screenshots/01_failed_logons_by_ip.png)
+**1. Brute-force burst (failed logons)**
+Condition: the same IP makes 10 or more failed logons within a 5-minute window.
+![Brute-force burst](screenshots/01_brute_force_burst.png)
 
-**2. Successful logon after repeated failures**
-![Success after failures](screenshots/02_success_after_failures.png)
+**2. Brute force then successful logon**
+Condition: the same IP makes 10 or more failed logons within 5 minutes, and then logs on successfully.
+![Brute force then successful logon](screenshots/02_brute_force_then_success.png)
 
 **3. Encoded PowerShell**
+Condition: PowerShell is started with an encoded command (`-enc` or `-EncodedCommand`).
 ![Encoded PowerShell](screenshots/03_encoded_powershell.png)
 
-**4. Failed logons over time**
-![Failed logons timechart](screenshots/04_failed_logons_timechart.png)
+**4. Failed-logon spikes per 5 minutes**
+Condition: a 5-minute period with 10 or more failed logons across the environment.
+![Failed-logon spikes](screenshots/04_failed_logon_spikes.png)
 
-**5. Okta MFA push fatigue**
-![MFA push fatigue](screenshots/05_mfa_push_fatigue.png)
+**5. MFA fatigue**
+Condition: 3 or more denied pushes for one user within 10 minutes, all from one IP, followed by an approved push.
+![MFA fatigue](screenshots/05_mfa_fatigue.png)
 
-**6. Okta impossible travel**
-![Okta impossible travel](screenshots/06_okta_impossible_travel.png)
+**6. Impossible travel**
+Condition: two successful sign-ins by one user that are at least 500 km apart and would need a speed above 900 km/h.
+![Impossible travel](screenshots/06_impossible_travel.png)
 
-**7. AWS access key used from more than one IP**
-![AWS key from multiple IPs](screenshots/07_aws_key_multiple_ips.png)
+**7. AWS access key used from a new IP for sensitive actions**
+Condition: a key's usual IP is the one it uses most; alert if the same key is also used from another IP that performs sensitive actions (CreateUser, AttachUserPolicy, PutUserPolicy, CreateAccessKey, StopLogging, DeleteTrail).
+![AWS key from a new IP](screenshots/07_aws_key_new_ip.png)
 
 ## How the automation works
 
@@ -84,7 +92,8 @@ Screenshots from my own Splunk run on the sample data (time range: All time).
 
 ## Limits and next steps
 
-- Data is synthetic and small; thresholds (10 failures in 5 minutes, 900 km/h) are examples, not tuned values.
+- Data is synthetic and small; thresholds (10 failures in 5 minutes, 3 denied pushes in 10 minutes, 500 km and 900 km/h) are examples, not tuned values.
+- Searches 1, 2 and 5 use sliding time windows; search 4 uses fixed 5-minute buckets. Search 6 calculates real distance and speed with the haversine formula.
 - Enrichment is offline; a real version would call a threat-intel API.
 - Next: turn the triage flow into a real SOAR playbook, add a phishing-email scenario, and measure false positives against noisier data.
 
