@@ -1,63 +1,138 @@
-# SPL queries for the SOC lab (index=soc_lab). Field names match data/sample/*.json
-# after Splunk's JSON search-time extraction. Run each one with the time range set to "All time".
-# Searches 1-5 are the core set; 6 and 7 cover the Okta and AWS scenarios.
+# SPL queries for the SOC lab (index=soc_lab).
+# Field names match data/sample/*.json after Splunk's JSON search-time extraction.
+# Run each one with the time range set to "All time".
+# Thresholds match the Python detections and the Sigma-style rules in this repo.
 
 # ---------------------------------------------------------------------------
-# 1. Failed logons by source IP (brute-force triage)
-#    Why: one IP with many failures against several accounts is the classic brute-force shape.
+# 1. Brute-force burst (failed logons)
+# Condition: the same IP makes 10 or more failed logons within a 5-minute window.
 # ---------------------------------------------------------------------------
 index=soc_lab sourcetype=windows:security EventCode=4625
-| stats count AS failures dc(TargetUserName) AS accounts_targeted BY IpAddress
-| where failures >= 10
-| sort - failures
+| sort 0 _time
+| streamstats time_window=5m count AS failures_in_5m BY IpAddress
+| stats max(failures_in_5m) AS max_failures_in_5m dc(TargetUserName) AS accounts_targeted min(_time) AS first_failure max(_time) AS last_failure BY IpAddress
+| where max_failures_in_5m >= 10
+| eval first_failure=strftime(first_failure,"%Y-%m-%d %H:%M:%S"), last_failure=strftime(last_failure,"%Y-%m-%d %H:%M:%S")
+| sort - max_failures_in_5m
+
+# Steps:
+# 1. Take failed logons only, then put them in time order. streamstats needs this.
+# 2. For every failure, count the failures from the same IP in the previous 5 minutes (the sliding window) and store it as failures_in_5m.
+# 3. Collapse to one row per IP. Keep its biggest 5-minute count, the number of different usernames tried, and the first and last failure times.
+# 4. Keep only IPs whose biggest count reached 10 or more. This is the condition.
+# 5. Show the times as readable text, and put the worst IP first.
 
 # ---------------------------------------------------------------------------
-# 2. Successful logon after repeated failures from the same IP
-#    Why: failures alone are noise; failures followed by a success mean possible compromise.
+# 2. Brute force then successful logon
+# Condition: the same IP makes 10 or more failed logons within 5 minutes, and then logs on successfully.
 # ---------------------------------------------------------------------------
 index=soc_lab sourcetype=windows:security (EventCode=4625 OR EventCode=4624)
-| stats count(eval(EventCode=4625)) AS failures count(eval(EventCode=4624)) AS successes values(TargetUserName) AS accounts BY IpAddress
-| where failures >= 10 AND successes >= 1
+| sort 0 _time
+| streamstats time_window=5m count(eval(EventCode=4625)) AS failures_in_5m BY IpAddress
+| where EventCode=4624 AND failures_in_5m >= 10
+| table _time IpAddress TargetUserName Computer LogonType failures_in_5m
+
+# Steps:
+# 1. Take failed (4625) and successful (4624) logons together, then put them in time order.
+# 2. For every event, count how many of the same IP's events in the previous 5 minutes were failed logons (the sliding window) and store it as failures_in_5m.
+# 3. Keep only successful logons (4624) where that count is 10 or more: a success right after at least 10 failures from the same IP.
+# 4. Show when it happened, the IP, the account, the machine, the logon type (10 = Remote Desktop) and the failure count.
 
 # ---------------------------------------------------------------------------
 # 3. Encoded PowerShell
-#    Why: attackers hide commands with -enc.
+# Condition: PowerShell is started with an encoded command (-enc or -EncodedCommand).
 # ---------------------------------------------------------------------------
-index=soc_lab sourcetype=windows:security EventCode=4688 CommandLine="*-enc*"
-| table _time Computer SubjectUserName ParentProcessName CommandLine
+index=soc_lab sourcetype=windows:security EventCode=4688 NewProcessName="*\\powershell.exe" (CommandLine="* -enc *" OR CommandLine="* -EncodedCommand *")
+| table _time Computer SubjectUserName ParentProcessName NewProcessName CommandLine
+
+# Steps:
+# 1. Take process-start events (4688).
+# 2. Keep only programs whose path ends in \powershell.exe, so the program really is PowerShell.
+# 3. Keep only command lines that contain " -enc " or " -EncodedCommand " (with a space on each side), so only the real switch matches.
+# 4. Show the time, machine, user, parent program, program path and the full command.
 
 # ---------------------------------------------------------------------------
-# 4. Failed logons over time (time-based aggregation)
-#    Why: a spike on the chart shows when an attack started and how long it lasted.
+# 4. Failed-logon spikes per 5 minutes
+# Condition: a 5-minute period with 10 or more failed logons across the environment.
 # ---------------------------------------------------------------------------
 index=soc_lab sourcetype=windows:security EventCode=4625
-| timechart span=5m count AS failed_logons
+| bin _time span=5m
+| stats count AS failed_logons values(IpAddress) AS source_ips BY _time
+| where failed_logons >= 10
+| sort 0 _time
+
+# Optional chart view of the same data:
+# index=soc_lab sourcetype=windows:security EventCode=4625
+# | timechart span=5m count AS failed_logons
+
+# Steps:
+# 1. Take failed logons and round each event's time down to a fixed 5-minute bucket.
+# 2. Count the failures in each bucket and list the IPs involved.
+# 3. Keep only buckets with 10 or more failures. This is the condition.
+# 4. Show the oldest bucket first.
 
 # ---------------------------------------------------------------------------
-# 5. Okta MFA push fatigue
-#    Why: many denied pushes for one user in a short time means someone is spamming approvals.
+# 5. MFA fatigue
+# Condition: 3 or more denied pushes for one user within 10 minutes, all from one IP, followed by an approved push.
 # ---------------------------------------------------------------------------
-index=soc_lab sourcetype=okta:system eventType="user.mfa.okta_verify.deny_push"
-| bin _time span=10m
-| stats count AS denied_pushes values(client.ipAddress) AS src_ip BY _time actor.alternateId
-| where denied_pushes >= 3
+index=soc_lab sourcetype=okta:system (eventType="user.mfa.okta_verify.deny_push" OR eventType="user.authentication.auth_via_mfa")
+| rename actor.alternateId AS user, client.ipAddress AS src_ip, outcome.result AS result
+| sort 0 _time
+| streamstats time_window=10m count(eval(eventType="user.mfa.okta_verify.deny_push")) AS denied_in_10m dc(src_ip) AS ips_in_10m BY user
+| where eventType="user.authentication.auth_via_mfa" AND result="SUCCESS" AND denied_in_10m >= 3 AND ips_in_10m=1
+| table _time user src_ip denied_in_10m result
+
+# Steps:
+# 1. Take denied pushes and MFA approvals, rename the fields and put them in time order.
+# 2. For every event, per user and over the last 10 minutes, count the denied pushes and count how many different IPs were involved.
+# 3. Keep only an approval (auth_via_mfa with result SUCCESS) where there were at least 3 denials and only one IP.
+# 4. Show when the approval happened, the user, the IP, the denial count and the result.
 
 # ---------------------------------------------------------------------------
-# 6. Okta impossible travel (city change in under an hour)
-#    Why: a person cannot be in Pune and Frankfurt 40 minutes apart.
+# 6. Impossible travel
+# Condition: two successful sign-ins by one user that are at least 500 km apart and would need a speed above 900 km/h.
 # ---------------------------------------------------------------------------
 index=soc_lab sourcetype=okta:system eventType="user.session.start" outcome.result=SUCCESS
-| rename actor.alternateId AS user, client.geographicalContext.city AS city, client.ipAddress AS src_ip
+| rename actor.alternateId AS user, client.ipAddress AS src_ip, client.geographicalContext.city AS city, client.geographicalContext.geolocation.lat AS lat, client.geographicalContext.geolocation.lon AS lon
 | sort 0 user _time
-| streamstats current=f window=1 last(_time) AS prev_time last(city) AS prev_city BY user
-| where isnotnull(prev_city) AND city!=prev_city AND (_time-prev_time) < 3600
-| eval minutes_apart=round((_time-prev_time)/60)
-| table _time user prev_city city src_ip minutes_apart
+| streamstats current=f window=1 last(_time) AS prev_time last(city) AS prev_city last(src_ip) AS prev_ip last(lat) AS prev_lat last(lon) AS prev_lon BY user
+| where isnotnull(prev_time)
+| eval hours=(_time-prev_time)/3600
+| where hours > 0
+| eval dist_raw=6371*2*asin(sqrt(pow(sin(((lat-prev_lat)*pi()/180)/2),2)+cos(prev_lat*pi()/180)*cos(lat*pi()/180)*pow(sin(((lon-prev_lon)*pi()/180)/2),2)))
+| eval distance_km=round(dist_raw), speed_kmh=round(dist_raw/hours), minutes_apart=round(hours*60)
+| where distance_km >= 500 AND speed_kmh > 900
+| table _time user prev_city city prev_ip src_ip distance_km minutes_apart speed_kmh
+
+# Steps:
+# 1. Take successful Okta sign-ins and rename the fields, including latitude and longitude.
+# 2. Sort by user, then time. Add the previous sign-in's time, city, IP and coordinates to each row.
+# 3. Drop each user's first sign-in, which has nothing before it.
+# 4. Calculate the hours between the two sign-ins, and skip any with 0 hours.
+# 5. Calculate the distance between the two coordinates with the haversine formula (great-circle distance, Earth radius 6,371 km).
+# 6. Calculate the rounded distance, the speed (distance divided by hours) and the minutes between the sign-ins.
+# 7. Keep only sign-ins at least 500 km apart and faster than 900 km/h. This is the condition.
+# 8. Show the time, user, both cities and IPs, distance, minutes apart and speed.
 
 # ---------------------------------------------------------------------------
-# 7. AWS access key used from more than one IP
-#    Why: a key that suddenly appears from a new IP may have leaked.
+# 7. AWS access key used from a new IP for sensitive actions
+# Condition: a key's usual IP is the one it uses most. Alert if the same key is also used from another IP and that IP does sensitive actions (CreateUser, AttachUserPolicy, PutUserPolicy, CreateAccessKey, StopLogging, DeleteTrail).
 # ---------------------------------------------------------------------------
 index=soc_lab sourcetype=aws:cloudtrail
-| stats count dc(sourceIPAddress) AS ips values(sourceIPAddress) AS source_ips values(eventName) AS actions BY userIdentity.accessKeyId userIdentity.userName
-| where ips > 1
+| rename userIdentity.accessKeyId AS access_key, userIdentity.userName AS aws_user
+| eval sensitive=if(match(eventName,"^(CreateUser|AttachUserPolicy|PutUserPolicy|CreateAccessKey|StopLogging|DeleteTrail)$"),1,0)
+| stats count AS events sum(sensitive) AS sensitive_actions values(eventName) AS actions min(_time) AS first_seen BY access_key aws_user sourceIPAddress
+| eventstats dc(sourceIPAddress) AS ips_for_key BY access_key
+| sort 0 access_key, -events
+| eventstats first(sourceIPAddress) AS usual_ip BY access_key
+| where ips_for_key > 1 AND sourceIPAddress!=usual_ip AND sensitive_actions >= 1
+| eval first_seen=strftime(first_seen,"%Y-%m-%d %H:%M:%S")
+| table access_key aws_user usual_ip sourceIPAddress events sensitive_actions actions first_seen
+
+# Steps:
+# 1. Rename the key and user fields. Mark each event 1 if it is one of the six sensitive actions, otherwise 0.
+# 2. Collapse to one row per key, user and IP: how many events, how many sensitive, which actions, and the first time.
+# 3. Add a column for how many different IPs each key has used.
+# 4. Sort each key's rows with its busiest IP first, then store that first IP as usual_ip (the most-used-IP rule).
+# 5. Keep rows where the key has more than one IP, this row's IP is not the usual IP, and it did at least one sensitive action.
+# 6. Show the first-seen time as readable text, with the key, user, usual IP, new IP, counts and actions.
