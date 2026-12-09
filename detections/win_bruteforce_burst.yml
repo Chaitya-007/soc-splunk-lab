@@ -1,19 +1,21 @@
 title: Burst of Failed Windows Logons From One Source IP
 id: 6f1c1d0e-5b7a-4c1e-9a43-2d1f7b0c8a11
-status: experimental
+status: experimental  # new rule, not yet tuned on real data
 description: Ten or more failed logons (4625) from the same source IP within five minutes.
 author: Chaitanya Asole
 date: 2026/11/25
 tags:
-  - attack.credential_access
-  - attack.t1110.001
+  - attack.credential_access  # MITRE tactic: Credential Access
+  - attack.t1110.001          # MITRE technique: Brute Force, Password Guessing
 logsource:
   product: windows
   service: security
 detection:
   selection:
-    EventID: 4625
+    EventID: 4625  # Windows event 4625 = failed logon (Splunk names this field EventCode)
   timeframe: 5m
+  # Older Sigma aggregation syntax: count failed logons per source IP within the
+  # timeframe and alert at 10 or more.
   condition: selection | count(IpAddress) by IpAddress >= 10
 falsepositives:
   - Vulnerability scanners and misconfigured services with an old saved password
