@@ -1,23 +1,23 @@
 title: PowerShell Started With an Encoded Command
 id: 0b8f6a52-93de-4f6e-8d0a-7c3e4e5a9b22
-status: experimental
+status: experimental  # new rule, not yet tuned on real data
 description: PowerShell launched with -enc / -EncodedCommand, often used to hide what a command does.
 author: Chaitanya Asole
 date: 2026/11/25
 tags:
-  - attack.execution
-  - attack.t1059.001
+  - attack.execution    # MITRE tactic: Execution
+  - attack.t1059.001    # MITRE technique: Command and Scripting Interpreter, PowerShell
 logsource:
   product: windows
-  category: process_creation
+  category: process_creation  # events that record a program being started (Windows 4688)
 detection:
   selection_img:
-    NewProcessName|endswith: '\powershell.exe'
+    NewProcessName|endswith: '\powershell.exe'  # |endswith: the program path ends with this
   selection_cmd:
-    CommandLine|contains:
-      - ' -enc '
+    CommandLine|contains:  # |contains: the command line contains any of these
+      - ' -enc '            # spaces on both sides, so only the real switch matches
       - ' -EncodedCommand '
-  condition: selection_img and selection_cmd
+  condition: selection_img and selection_cmd  # both parts must be true
 falsepositives:
   - Some management and deployment tools use encoded commands (tune by parent process)
 level: high
